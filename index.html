@@ -1079,7 +1079,8 @@ async function saveRecoveredWalkDirectly(){
     durationMs: r.elapsedMs || 0,
     distance: r.draftDistance ? parseFloat(r.draftDistance) : (route ? parseFloat(routeDistanceMiles(route).toFixed(2)) : null),
     note: r.draftNote || '',
-    date: new Date().toISOString(),
+    date: new Date((r.savedAt ? new Date(r.savedAt).getTime() : Date.now()) - (r.elapsedMs||0)).toISOString(),
+    startFmt: 2,
     route,
     pee: r.peeCount || 0,
     poop: r.poopCount || 0
@@ -1120,6 +1121,13 @@ function fmtDateTime(d){
 }
 
 function dogById(id){ return state.dogs.find(d=>d.id===id); }
+
+// A walk's start time. Walks saved before startFmt:2 stored the moment Save was tapped (the END of the walk).
+function walkStart(w){
+  const d = new Date(w.date);
+  return w.startFmt===2 ? d : new Date(d.getTime() - (w.durationMs||0));
+}
+function walkEnd(w){ return new Date(walkStart(w).getTime() + (w.durationMs||0)); }
 
 let lastMainTab = 'track';
 function switchTab(tab){
@@ -1281,7 +1289,8 @@ function saveWalk(distance, note){
     durationMs: elapsedMs,
     distance: distance ? parseFloat(distance) : (lastSavedRoute.length>1 ? parseFloat(routeDistanceMiles(lastSavedRoute).toFixed(2)) : null),
     note: note || '',
-    date: new Date().toISOString(),
+    date: new Date(Date.now() - elapsedMs).toISOString(),
+    startFmt: 2,
     route: lastSavedRoute.length>1 ? lastSavedRoute : null,
     pee: peeCount,
     poop: poopCount
@@ -1649,6 +1658,7 @@ function saveEditWalk(id, startVal, endVal){
       const newEnd = new Date(endVal);
       if(!isNaN(newStart) && !isNaN(newEnd) && newEnd >= newStart){
         w.date = newStart.toISOString();
+        w.startFmt = 2;
         w.durationMs = newEnd - newStart;
       }
     }
@@ -1837,7 +1847,7 @@ async function buildWalkSnapshot(w, opts={}){
   const W = 640, padding = 32, contentW = W - padding*2;
   const measure = document.createElement('canvas').getContext('2d');
 
-  const d = new Date(w.date);
+  const d = walkStart(w);
   const dateStr = d.toLocaleDateString(undefined,{month:'long',day:'numeric',year:'numeric'}) + ' · ' + d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'});
 
   let noteLines = [];
@@ -2202,7 +2212,7 @@ function getInvoiceableRecords(){
     ...state.boarding.map(r => ({ type:'boarding', id:r.id, record:r }))
   ];
 }
-function invRecordDate(type, r){ return type==='walk' ? new Date(r.date) : new Date(r.checkInAt); }
+function invRecordDate(type, r){ return type==='walk' ? walkStart(r) : new Date(r.checkInAt); }
 function invRecordDurationMs(type, r){
   if(type==='walk') return r.durationMs;
   return r.checkOutAt ? (new Date(r.checkOutAt) - new Date(r.checkInAt)) : null;
@@ -2858,7 +2868,7 @@ function renderHistory(container){
   const daycareItems = state.daycare.filter(s => (historyFilter==='all' || s.dogIds.includes(historyFilter)) && (historyTypeFilter==='all' || historyTypeFilter==='daycare') && statusMatches('daycare', s.id));
   const boardingItems = state.boarding.filter(s => (historyFilter==='all' || s.dogIds.includes(historyFilter)) && (historyTypeFilter==='all' || historyTypeFilter==='boarding') && statusMatches('boarding', s.id));
   const combined = [
-    ...walks.map(w => ({ type:'walk', sortDate:w.date, data:w })),
+    ...walks.map(w => ({ type:'walk', sortDate:walkStart(w).toISOString(), data:w })),
     ...daycareItems.map(s => ({ type:'daycare', sortDate:s.checkInAt, data:s })),
     ...boardingItems.map(s => ({ type:'boarding', sortDate:s.checkInAt, data:s }))
   ].sort((a,b)=> new Date(b.sortDate) - new Date(a.sortDate));
@@ -2989,7 +2999,7 @@ function renderHistory(container){
     }
 
     const w = item.data;
-    const d = new Date(w.date);
+    const d = walkStart(w);
     const dateStr = d.toLocaleDateString(undefined,{month:'short',day:'numeric',year:'numeric'}) + ' · ' + d.toLocaleTimeString(undefined,{hour:'numeric',minute:'2-digit'});
     const isOpen = expandedWalks.has(w.id);
     const isEditing = editingWalkId === w.id;
@@ -3027,10 +3037,10 @@ function renderHistory(container){
           ${w.distance ? `<div>${w.distance} mi<span>Distance</span></div>` : ''}
         </div>`;
       if(isEditing){
-        const endIso = new Date(new Date(w.date).getTime()+w.durationMs).toISOString();
+        const endIso = walkEnd(w).toISOString();
         html += `<div class="field" style="margin-top:14px;">
           <label>Start time</label>
-          <input type="datetime-local" id="editWalkStart_${w.id}" value="${toDatetimeLocal(w.date)}">
+          <input type="datetime-local" id="editWalkStart_${w.id}" value="${toDatetimeLocal(walkStart(w).toISOString())}">
         </div>
         <div class="field">
           <label>End time</label>
