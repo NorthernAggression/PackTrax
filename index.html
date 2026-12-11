@@ -1765,8 +1765,9 @@ async function renderMapCanvas(route, targetW, targetH){
   const lats = route.map(p=>p.lat), lngs = route.map(p=>p.lng);
   let minLat=Math.min(...lats), maxLat=Math.max(...lats);
   let minLng=Math.min(...lngs), maxLng=Math.max(...lngs);
-  const latPad = Math.max((maxLat-minLat)*0.18, 0.0006);
-  const lngPad = Math.max((maxLng-minLng)*0.18, 0.0006);
+  // generous breathing room around the route
+  const latPad = Math.max((maxLat-minLat)*0.30, 0.0008);
+  const lngPad = Math.max((maxLng-minLng)*0.30, 0.0008);
   minLat-=latPad; maxLat+=latPad; minLng-=lngPad; maxLng+=lngPad;
 
   let zoom = 18, x0,y0,x1,y1;
@@ -1776,23 +1777,32 @@ async function renderMapCanvas(route, targetW, targetH){
     if((x1-x0)*TILE <= targetW*1.4 && (y1-y0)*TILE <= targetH*1.4) break;
   }
 
-  const txMin = Math.floor(x0), txMax = Math.floor(x1);
-  const tyMin = Math.floor(y0), tyMax = Math.floor(y1);
-  const gridW = (txMax-txMin+1)*TILE, gridH = (tyMax-tyMin+1)*TILE;
+  // Widen the view to the frame's own shape, centred on the route, so the whole
+  // image is real map (more surrounding streets) instead of a tight crop with bars.
+  const boxW = (x1-x0)*TILE, boxH = (y1-y0)*TILE;
+  const scale = Math.min(targetW/boxW, targetH/boxH);
+  const viewW = targetW/scale/TILE, viewH = targetH/scale/TILE;    // in tiles
+  const cx = (x0+x1)/2, cy = (y0+y1)/2;
+  const vx0 = cx - viewW/2, vy0 = cy - viewH/2;
+  const vx1 = cx + viewW/2, vy1 = cy + viewH/2;
+
+  const worldTiles = Math.pow(2, zoom);
+  const txMin = Math.floor(vx0), txMax = Math.floor(vx1);
+  const tyMin = Math.floor(vy0), tyMax = Math.floor(vy1);
   const gridCanvas = document.createElement('canvas');
-  gridCanvas.width = gridW; gridCanvas.height = gridH;
+  gridCanvas.width = (txMax-txMin+1)*TILE; gridCanvas.height = (tyMax-tyMin+1)*TILE;
   const gctx = gridCanvas.getContext('2d');
 
   const subdomains = ['a','b','c','d'];
   let si = 0;
   let loadedCount = 0;
-  let totalCount = 0;
   const loads = [];
   for(let tx=txMin; tx<=txMax; tx++){
     for(let ty=tyMin; ty<=tyMax; ty++){
-      const s = subdomains[si++ % subdomains.length];
-      totalCount++;
-      loads.push(loadMapTile(zoom, tx, ty, s).then(img=>{
+      if(ty < 0 || ty >= worldTiles) continue;
+      const wrappedX = ((tx % worldTiles) + worldTiles) % worldTiles;
+      const sd = subdomains[si++ % subdomains.length];
+      loads.push(loadMapTile(zoom, wrappedX, ty, sd).then(img=>{
         if(img){ gctx.drawImage(img, (tx-txMin)*TILE, (ty-tyMin)*TILE, TILE, TILE); loadedCount++; }
       }));
     }
@@ -1803,23 +1813,20 @@ async function renderMapCanvas(route, targetW, targetH){
   // caller fall back to the abstract route sketch instead of a blank map.
   if(loadedCount === 0) return null;
 
-  const srcX = (x0-txMin)*TILE, srcY = (y0-tyMin)*TILE;
-  const srcW = (x1-x0)*TILE, srcH = (y1-y0)*TILE;
-  const fitScale = Math.min(targetW/srcW, targetH/srcH);
-  const drawW = srcW*fitScale, drawH = srcH*fitScale;
-  const offsetX = (targetW-drawW)/2, offsetY = (targetH-drawH)/2;
+  const srcX = (vx0-txMin)*TILE, srcY = (vy0-tyMin)*TILE;
+  const srcW = viewW*TILE, srcH = viewH*TILE;
 
   const outCanvas = document.createElement('canvas');
   outCanvas.width = targetW; outCanvas.height = targetH;
   const octx = outCanvas.getContext('2d');
   octx.fillStyle = '#dcd6c2';
   octx.fillRect(0,0,targetW,targetH);
-  octx.drawImage(gridCanvas, srcX, srcY, srcW, srcH, offsetX, offsetY, drawW, drawH);
+  octx.drawImage(gridCanvas, srcX, srcY, srcW, srcH, 0, 0, targetW, targetH);
 
   const project = p => {
     const gx = (lon2tileX(p.lng, zoom)-txMin)*TILE;
     const gy = (lat2tileY(p.lat, zoom)-tyMin)*TILE;
-    return [ offsetX + (gx-srcX)*fitScale, offsetY + (gy-srcY)*fitScale ];
+    return [ (gx-srcX)*scale, (gy-srcY)*scale ];
   };
 
   octx.beginPath();
