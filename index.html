@@ -272,6 +272,9 @@ let state = { dogs: [], walks: [], daycare: [], boarding: [], invoices: [] };
 function defaultSettings(){ return { businessName:'', venmo:'', zelle:'', priceWalk:15, priceDaycare:25, priceBoarding:50 }; }
 let settings = defaultSettings();
 let currentUid = null, currentEmail = null;   // who is signed in
+const GUEST_ID = 'guest';
+function isGuest(){ return currentUid === GUEST_ID; }
+let pendingGuestImport = false;               // just signed in from guest mode: offer to bring the data along
 let authEpoch = 0;                            // bumps whenever the signed-in user changes
 let initialLoadDone = false, loadFailed = false;
 let activeTab = 'track';
@@ -624,6 +627,7 @@ try{ db.enablePersistence({synchronizeTabs:true}).catch(()=>{}); }catch(e){}
 // A signed-in user only ever reads/writes users/<their uid>/data/*
 function docRef(key){
   if(!currentUid) throw new Error('not signed in');
+  if(isGuest()) return guestDocRef(key);
   return db.collection('users').doc(currentUid).collection('data').doc(key);
 }
 
@@ -655,6 +659,16 @@ async function remoteLoadList(key, meta){
 }
 // Writes only the chunks listed in writeIdx, plus the meta doc, in one atomic batch
 async function remoteWriteList(key, chunks, writeIdx, prevCount, ver){
+  if(isGuest()){
+    const sets = writeIdx.map(i=> [chunkDocKey(key,i), { items:chunks[i], fmt:2 }]);
+    const dels = [];
+    for(let i=chunks.length;i<prevCount;i++) dels.push(chunkDocKey(key,i));
+    await guestWriteBatch(sets, dels, m=>{
+      m.versions = Object.assign({}, m.versions, { [key]: ver });
+      m.counts = Object.assign({}, m.counts, { [key]: chunks.length });
+    });
+    return;
+  }
   const batch = db.batch();
   const now = new Date().toISOString();
   writeIdx.forEach(i=> batch.set(docRef(chunkDocKey(key,i)), { items:chunks[i], fmt:2, savedAt:now }));
@@ -673,7 +687,7 @@ function startAuth(){
   firebase.auth().onAuthStateChanged(user=>{
     if(user && !user.isAnonymous) onSignedIn(user.uid, user.email);
     else if(user && user.isAnonymous) firebase.auth().signOut();   // old pre-accounts session
-    else onSignedOut();
+    else if(!isGuest()) onSignedOut();                               // (guests have no account to check)
   });
 }
 function authSignIn(email, pw){ return firebase.auth().signInWithEmailAndPassword(email, pw); }
@@ -702,7 +716,7 @@ function authErrorText(err){
 function cacheKey(key){ return 'packtrax-cache:' + currentUid + ':' + key; }
 const CACHE_KEYS = ['dogs','walks','daycare','boarding','invoices'];
 function cacheWrite(key, items){
-  if(!currentUid) return false;
+  if(!currentUid || isGuest()) return false;
   try{ localStorage.setItem(cacheKey(key), JSON.stringify(items)); return true; }
   catch(e){
     // too big for local storage: drop the stale copy so it can never override newer cloud data
@@ -711,7 +725,7 @@ function cacheWrite(key, items){
   }
 }
 function hydrateFromCache(){
-  if(!currentUid) return;
+  if(!currentUid || isGuest()) return;
   try{
     const rs = localStorage.getItem(cacheKey('settings'));
     if(rs) settings = Object.assign(defaultSettings(), JSON.parse(rs));
@@ -724,6 +738,99 @@ function hydrateFromCache(){
   });
 }
 
+
+// ---- Guest mode: everything stays on this device in IndexedDB (far roomier than localStorage) ----
+let guestDbPromise = null;
+function guestDb(){
+  if(!guestDbPromise){
+    guestDbPromise = new Promise((resolve, reject)=>{
+      const req = indexedDB.open('packtrax-guest', 1);
+      req.onupgradeneeded = ()=>{ req.result.createObjectStore('docs'); };
+      req.onsuccess = ()=> resolve(req.result);
+      req.onerror = ()=> { guestDbPromise = null; reject(req.error); };
+    });
+  }
+  return guestDbPromise;
+}
+async function guestGet(key){
+  const db = await guestDb();
+  return new Promise((resolve, reject)=>{
+    const r = db.transaction('docs').objectStore('docs').get(key);
+    r.onsuccess = ()=> resolve(r.result);
+    r.onerror = ()=> reject(r.error);
+  });
+}
+async function guestSet(key, val){
+  const db = await guestDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction('docs','readwrite');
+    tx.objectStore('docs').put(val, key);
+    tx.oncomplete = ()=> resolve();
+    tx.onerror = tx.onabort = ()=> reject(tx.error || new Error('guest save failed'));
+  });
+}
+async function guestDel(key){
+  const db = await guestDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction('docs','readwrite');
+    tx.objectStore('docs').delete(key);
+    tx.oncomplete = ()=> resolve();
+    tx.onerror = tx.onabort = ()=> reject(tx.error || new Error('guest delete failed'));
+  });
+}
+function guestDocRef(key){
+  return {
+    async get(){
+      const v = await guestGet(key);
+      return (v===undefined || v===null) ? { exists:false, data:()=>null } : { exists:true, data:()=>JSON.parse(JSON.stringify(v)) };
+    },
+    async set(obj){ await guestSet(key, obj); },
+    async delete(){ await guestDel(key); }
+  };
+}
+// One atomic transaction: chunk writes, deletes, and the meta update together
+async function guestWriteBatch(sets, dels, patchMeta){
+  const db = await guestDb();
+  return new Promise((resolve, reject)=>{
+    const tx = db.transaction('docs','readwrite');
+    const st = tx.objectStore('docs');
+    sets.forEach(([k,v])=> st.put(v,k));
+    dels.forEach(k=> st.delete(k));
+    const g = st.get('meta');
+    g.onsuccess = ()=>{ const m = g.result || {}; patchMeta(m); st.put(m,'meta'); };
+    tx.oncomplete = ()=> resolve();
+    tx.onerror = tx.onabort = ()=> reject(tx.error || new Error('guest save failed'));
+  });
+}
+async function guestReadList(key){
+  try{
+    const d0 = await guestGet(key);
+    if(!d0) return [];
+    const meta = (await guestGet('meta')) || {};
+    const n = (meta.counts && meta.counts[key]) || d0.chunks || 1;
+    let items = d0.items || [];
+    for(let i=1;i<n;i++){
+      const di = await guestGet(chunkDocKey(key,i));
+      if(di) items = items.concat(di.items || []);
+    }
+    if(d0.fmt===2 && REVERSED[key]) items = items.slice().reverse();
+    return items;
+  }catch(e){ return []; }
+}
+async function guestClearAll(){
+  const db = await guestDb();
+  await new Promise((resolve, reject)=>{
+    const tx = db.transaction('docs','readwrite');
+    tx.objectStore('docs').clear();
+    tx.oncomplete = ()=> resolve();
+    tx.onerror = tx.onabort = ()=> reject(tx.error);
+  });
+  try{
+    Object.keys(localStorage).forEach(k=>{
+      if(/^packtrax-(ver|hashes|chunks|pending):guest:/.test(k) || k==='packtrax-active:guest' || k==='packtrax-active-cleared:guest') localStorage.removeItem(k);
+    });
+  }catch(e){}
+}
 
 // ---- Chunked list storage: a Firestore document tops out near 1 MiB, so big lists are split ----
 const CHUNK_CHARS = 400000;
@@ -788,9 +895,11 @@ function setSyncError(on){
     el = document.createElement('div');
     el.id = 'syncBanner';
     el.style.cssText = 'position:fixed;bottom:76px;left:12px;right:12px;background:#c1502e;color:#fff;padding:10px 14px;border-radius:8px;font-size:13px;z-index:9999;display:none;text-align:center;font-family:Inter,sans-serif;';
-    el.textContent = "Couldn't save to the cloud. Your latest changes are kept on this phone and will retry automatically.";
     document.body.appendChild(el);
   }
+  el.textContent = isGuest()
+    ? "Couldn't save on this device. Its storage may be full. Free up space, then try again."
+    : "Couldn't save to the cloud. Your latest changes are kept on this phone and will retry automatically.";
   el.style.display = on ? 'block' : 'none';
 }
 
@@ -855,7 +964,9 @@ function resetState(){
 
 function onSignedIn(uid, email){
   hideAuthScreen();
+  const wasGuest = isGuest();
   if(uid !== currentUid){
+    if(wasGuest) pendingGuestImport = true;
     authEpoch++;
     currentUid = uid;
     resetState();
@@ -868,6 +979,62 @@ function onSignedIn(uid, email){
   render();
   loadState();
 }
+function startGuest(){
+  hideAuthScreen();
+  if(!isGuest()){
+    authEpoch++;
+    currentUid = GUEST_ID; currentEmail = null;
+    resetState();
+    initialLoadDone = false; loadFailed = false;
+  }
+  try{ localStorage.setItem('packtrax-lastuid', GUEST_ID); }catch(e){}
+  render();
+  loadState();
+}
+function exitGuest(){
+  if(timerRunning || reviewing){ alert('Finish or save your current walk first.'); return; }
+  if(!confirm('Leave guest mode? Your data stays on this device, and you can come back to it by choosing Continue as guest.')) return;
+  onSignedOut();
+}
+async function deleteGuestData(){
+  if(!confirm('Delete ALL guest data on this device? This cannot be undone.')) return;
+  if(!confirm('Really delete every dog, walk, daycare, boarding stay and invoice saved in guest mode?')) return;
+  await guestClearAll();
+  resetState();
+  render();
+}
+async function offerGuestImport(){
+  const lists = {}; let any = 0;
+  for(const k of CACHE_KEYS){ lists[k] = await guestReadList(k); any += lists[k].length; }
+  if(!any) return;
+  if(!confirm('Copy your guest-mode data into this account?')) return;
+  const sortKey = { walks:'date', daycare:'checkInAt', boarding:'checkInAt', invoices:'createdAt' };
+  const saves = []; let added = 0;
+  CACHE_KEYS.forEach(k=>{
+    const map = new Map();
+    lists[k].forEach(it=> map.set(it.id, it));
+    state[k].forEach(it=> map.set(it.id, it));          // items already in the account win
+    const merged = Array.from(map.values());
+    if(sortKey[k]) merged.sort((a,b)=> new Date(b[sortKey[k]]) - new Date(a[sortKey[k]]));
+    const n = merged.length - state[k].length;
+    if(n>0){ state[k] = merged; added += n; saves.push(saveList(k)); }
+  });
+  try{
+    const gs = await guestGet('settings');
+    if(gs && gs.settings && JSON.stringify(settings)===JSON.stringify(defaultSettings())){
+      settings = Object.assign(defaultSettings(), gs.settings); saveSettings();
+    }
+  }catch(e){}
+  render();
+  await Promise.all(saves);
+  if(CACHE_KEYS.every(k=> !isPending(k))){
+    await guestClearAll();
+    alert('Copied ' + added + ' item' + (added!==1?'s':'') + ' into your account and removed them from guest mode.');
+  } else {
+    alert('Copied ' + added + ' item' + (added!==1?'s':'') + ', but they are not backed up yet. Your guest data was kept on this phone.');
+  }
+}
+
 function onSignedOut(){
   authEpoch++;
   currentUid = null; currentEmail = null;
@@ -898,6 +1065,11 @@ function showAuthScreen(){
         <button class="btn-ghost" id="authSignUpBtn" style="margin-top:10px;">Create account</button>
         <div style="text-align:center;margin-top:12px;"><a href="#" id="authForgot" style="font-size:12px;color:var(--ink-dim);">Forgot password?</a></div>
       </div>
+      <div class="card" id="authGuestCard">
+        <button class="btn-ghost" id="authGuestBtn">Continue as guest</button>
+        <div class="settings-note">Your data stays on this device only. If you clear the app's data or lose the phone, it can't be recovered.</div>
+      </div>
+      <div id="authCancelRow" style="display:none;text-align:center;margin-top:4px;"><a href="#" id="authCancel" style="font-size:13px;color:var(--parchment);">Back to guest mode</a></div>
       <div style="text-align:center;margin-top:14px;font-size:12px;"><a class="privacy-link" href="privacy.html" target="_blank" rel="noopener" style="color:var(--parchment);opacity:.8;">Privacy policy</a></div>
     </div>`;
     document.body.appendChild(el);
@@ -913,6 +1085,8 @@ function showAuthScreen(){
       const {email, pw} = creds(); msg(''); busy(true);
       Promise.resolve(authSignUp(email, pw)).catch(err=> msg(authErrorText(err))).then(()=> busy(false));
     });
+    $('#authGuestBtn').addEventListener('click', ()=> startGuest());
+    $('#authCancel').addEventListener('click', e=>{ e.preventDefault(); hideAuthScreen(); });
     $('#authForgot').addEventListener('click', e=>{
       e.preventDefault();
       const {email} = creds();
@@ -922,6 +1096,8 @@ function showAuthScreen(){
         .catch(err=> msg(authErrorText(err)));
     });
   }
+  const gc = el.querySelector('#authGuestCard'); if(gc) gc.style.display = isGuest() ? 'none' : 'block';
+  const cr = el.querySelector('#authCancelRow'); if(cr) cr.style.display = isGuest() ? 'block' : 'none';
   el.style.display = 'flex';
 }
 function hideAuthScreen(){
@@ -930,7 +1106,7 @@ function hideAuthScreen(){
 }
 
 // ---- Settings ----
-function cacheSettings(){ try{ localStorage.setItem(cacheKey('settings'), JSON.stringify(settings)); }catch(e){} }
+function cacheSettings(){ if(isGuest()) return; try{ localStorage.setItem(cacheKey('settings'), JSON.stringify(settings)); }catch(e){} }
 async function saveSettings(){
   if(!currentUid) return;
   cacheSettings();
@@ -981,6 +1157,7 @@ async function loadState(){
   recoveredWalk = candidates[0] || null;
   if(allOk) initialLoadDone = true; else loadFailed = true;
   render();
+  if(allOk && pendingGuestImport){ pendingGuestImport = false; offerGuestImport(); }
 }
 
 async function saveDogs(){ return saveList('dogs'); }
@@ -3328,12 +3505,20 @@ function renderSettings(container){
     <button class="btn-primary" id="exportCsvBtn">Export history to CSV</button>
     <div class="settings-note" id="exportStatus">Every walk, daycare visit and boarding stay with dogs, times, prices and payment status. Opens in Excel or Google Sheets.</div>
   </div>
-  <div class="card">
+  ${isGuest() ? `<div class="card">
+    <div class="settings-h">Guest mode</div>
+    <div style="font-size:14px;margin-bottom:8px;">Your data is saved only on this device.</div>
+    <div class="settings-note" style="margin-top:0;margin-bottom:12px;">If you clear the app's data or lose this phone, it can't be recovered. Create a free account to back it up and use it on other devices. Export to CSV also keeps a copy.</div>
+    <button class="btn-primary" id="guestUpgradeBtn">Create account or sign in</button>
+    <button class="btn-ghost" id="guestExitBtn" style="margin-top:10px;">Exit guest mode</button>
+    <button class="btn-ghost" id="guestDeleteBtn" style="margin-top:10px;">Delete all data on this device</button>
+    <div class="settings-note"><a class="privacy-link" href="privacy.html" target="_blank" rel="noopener">Privacy policy</a></div>
+  </div>` : `<div class="card">
     <div class="settings-h">Account</div>
     <div style="font-size:14px;margin-bottom:12px;">Signed in as <strong>${esc(currentEmail||'')}</strong></div>
     <button class="btn-ghost" id="signOutBtn">Sign out</button>
     <div class="settings-note"><a class="privacy-link" href="privacy.html" target="_blank" rel="noopener">Privacy policy</a></div>
-  </div>`;
+  </div>`}`;
 
   const num = (v, d) => { const n = parseFloat(v); return (isFinite(n) && n>=0) ? n : d; };
   const bind = (id, fn) => { const el = container.querySelector(id); if(el) el.addEventListener('change', ()=>{ fn(el); saveSettings(); }); };
@@ -3350,6 +3535,13 @@ function renderSettings(container){
     const st = container.querySelector('#exportStatus');
     if(st) st.textContent = n>0 ? 'Exported ' + n + ' record' + (n!==1?'s':'') + '. Check your Downloads folder.' : 'Nothing to export yet.';
   });
+
+  const gu = container.querySelector('#guestUpgradeBtn');
+  if(gu) gu.addEventListener('click', ()=> showAuthScreen());
+  const ge = container.querySelector('#guestExitBtn');
+  if(ge) ge.addEventListener('click', ()=> exitGuest());
+  const gd = container.querySelector('#guestDeleteBtn');
+  if(gd) gd.addEventListener('click', ()=> deleteGuestData());
 
   const so = container.querySelector('#signOutBtn');
   if(so) so.addEventListener('click', ()=>{
@@ -3378,6 +3570,7 @@ hydrateFromCache();       // last signed-in user's data, instantly
 initialLoadDone = currentUid ? hasAnyCache() : false;
 render();
 if(!currentUid) showAuthScreen();
+if(isGuest()) loadState();   // guests have no sign-in to wait for
 startAuth();              // confirms who is signed in, then loads from the cloud
 if('serviceWorker' in navigator){
   window.addEventListener('load', ()=>{
